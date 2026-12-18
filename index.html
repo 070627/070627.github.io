@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#05060c">
   <meta name="description" content="个人简历 · 基本信息、学习成绩、综合评价、兴趣特长与生活记录">
   <title>个人简历 · Resume</title>
-  <link rel="stylesheet" href="css/style.css?v=4">
+  <link rel="stylesheet" href="css/style.css?v=5">
 </head>
 <body>
 
@@ -217,6 +217,7 @@
     </div>
     <div class="editor__body" id="editorBody"></div>
     <div class="editor__foot">
+      <button type="button" data-action="open-sync">云同步</button>
       <button type="button" data-action="export">导出数据</button>
       <button type="button" data-action="import">导入数据</button>
       <button type="button" data-action="change-password">修改密码</button>
@@ -243,8 +244,34 @@
     </div>
   </div>
 
+  <!-- 云同步弹窗 -->
+  <div class="modal" id="syncModal" role="dialog" aria-modal="true" aria-labelledby="syncTitle">
+    <div class="modal__card">
+      <div class="modal__icon">
+        <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 18a5 5 0 0 1-.8-9.94A6 6 0 0 1 17.8 9.5 4 4 0 0 1 17 18H7Z"/><path d="M12 12v5M9.5 14.5 12 12l2.5 2.5"/></svg>
+      </div>
+      <h3 class="modal__title" id="syncTitle">云同步</h3>
+      <p class="modal__desc">连接你的 GitHub 数据仓库后，修改会自动同步，手机打开就能看到。令牌只保存在这个浏览器里。</p>
+      <div class="sync-status" id="syncStatus"></div>
+      <div class="field">
+        <label for="syncToken">GitHub 访问令牌（留空表示保持当前令牌）</label>
+        <input id="syncToken" type="password" autocomplete="off" spellcheck="false" placeholder="粘贴 GitHub Token">
+      </div>
+      <p class="hint">令牌需要有 <code>070627/resume-data</code> 仓库的 Contents 读写权限（经典令牌勾选 <code>repo</code> 即可）。<a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener noreferrer">创建一个细粒度令牌</a></p>
+      <p class="modal__error" id="syncError" role="alert"></p>
+      <div class="modal__actions">
+        <button class="btn btn--ghost btn--sm" type="button" id="syncCancel">关闭</button>
+        <button class="btn btn--primary btn--sm" type="button" id="syncConnect">连接并同步</button>
+      </div>
+      <div class="sync-actions">
+        <button type="button" class="link-btn" id="syncNow">立即同步</button>
+        <button type="button" class="link-btn" id="syncDisconnect">断开云同步</button>
+      </div>
+    </div>
+  </div>
+
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
-  <script src="js/main.js?v=4"></script>
+  <script src="js/main.js?v=5"></script>
 </body>
 </html>

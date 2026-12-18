@@ -1426,6 +1426,8 @@ body.editing .skill__bar span { width: var(--w); }
 .modal.open { opacity: 1; pointer-events: auto; }
 .modal__card {
   width: min(420px, 92vw);
+  max-height: calc(100vh - 40px);
+  overflow-y: auto;
   padding: 34px;
   border-radius: 24px;
   border: 1px solid var(--line);
@@ -1452,6 +1454,46 @@ body.editing .skill__bar span { width: var(--w); }
 .modal__error { min-height: 18px; margin: 6px 0 0; font-size: 12px; color: #ff8fa6; }
 .modal__actions { display: flex; gap: 10px; margin-top: 18px; }
 .modal__actions .btn { flex: 1; }
+.modal .btn:disabled { opacity: 0.5; cursor: default; }
+
+/* 云同步弹窗 */
+.sync-status {
+  margin: 0 0 16px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: rgba(255, 255, 255, 0.04);
+  font-size: 12px;
+  line-height: 1.65;
+  color: var(--muted);
+}
+.sync-status:empty { display: none; }
+.sync-status.ok { color: #9fe8c8; border-color: rgba(120, 220, 170, 0.28); background: rgba(120, 220, 170, 0.07); }
+.sync-status.warn { color: #ffd9a1; border-color: rgba(255, 200, 120, 0.28); background: rgba(255, 200, 120, 0.07); }
+.sync-status.error { color: #ff9bb0; border-color: rgba(255, 119, 148, 0.28); background: rgba(255, 119, 148, 0.07); }
+.hint code {
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: rgba(255, 255, 255, 0.07);
+  color: #cfd5ee;
+  font-size: 11px;
+}
+.hint a { color: #b4a8ff; text-decoration: underline; text-underline-offset: 2px; }
+.sync-actions { display: flex; gap: 16px; justify-content: center; margin-top: 14px; }
+.link-btn {
+  padding: 4px 2px;
+  border: 0;
+  background: none;
+  color: var(--muted);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  transition: color 0.2s ease;
+}
+.link-btn:hover { color: #fff; }
+.link-btn:disabled { opacity: 0.45; cursor: default; }
 
 /* ============================================================
    Toast

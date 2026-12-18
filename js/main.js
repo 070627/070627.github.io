@@ -12,6 +12,14 @@
      ------------------------------------------------------------ */
   const DATA_KEY = 'resume_site_data_v1';
   const LOCK_KEY = 'resume_site_lock_v1';
+  const SYNC_META_KEY = 'resume_site_sync_meta_v1';
+  const SYNC_TOKEN_KEY = 'resume_site_gh_token_v1';
+  const CLOUD = {
+    owner: '070627',
+    repo: 'resume-data',
+    branch: 'main',
+    path: 'data.json'
+  };
   const MAX_IMAGE_DIM = 1400;
   const IMAGE_QUALITY = 0.82;
   const MAX_IMAGE_FILE = 25 * 1024 * 1024;
@@ -177,6 +185,7 @@
   let saveTimer = null;
   let lastQuotaToast = 0;
   function saveSoon() {
+    markLocalChange();
     clearTimeout(saveTimer);
     saveTimer = setTimeout(saveData, 250);
   }
@@ -191,6 +200,562 @@
         lastQuotaToast = now;
         toast('保存失败：浏览器本地存储空间不足，请删除或压缩部分图片');
       }
+    }
+    if (syncMeta.dirty) scheduleCloudPush();
+  }
+
+  /* ------------------------------------------------------------
+     云同步（GitHub 数据仓库，公开读取 / 令牌写入）
+     ------------------------------------------------------------ */
+  function isDefaultData(value) {
+    return JSON.stringify(value) === JSON.stringify(DEFAULT_DATA);
+  }
+
+  function loadSyncMeta() {
+    let raw = null;
+    try {
+      raw = localStorage.getItem(SYNC_META_KEY);
+    } catch (err) {
+      raw = null;
+    }
+    if (raw) {
+      try {
+        const meta = JSON.parse(raw);
+        if (meta && typeof meta === 'object') {
+          return {
+            updatedAt: Number(meta.updatedAt) || 0,
+            dirty: !!meta.dirty,
+            sha: typeof meta.sha === 'string' ? meta.sha : '',
+            syncedAt: Number(meta.syncedAt) || 0
+          };
+        }
+      } catch (err) {
+        // 元数据损坏时按“有本地内容”重新迁移
+      }
+    }
+    const hasLocalData = !isDefaultData(data);
+    return {
+      // 旧版本地数据的修改时间未知，视为最旧：云端有数据时以云端为准，
+      // 云端还没有数据时首次连接会把本机内容推上去。
+      updatedAt: 0,
+      dirty: hasLocalData,
+      sha: '',
+      syncedAt: 0
+    };
+  }
+
+  let syncMeta = loadSyncMeta();
+  let pushTimer = null;
+  let pushing = false;
+  let pushAgain = false;
+  let cloudBusy = false;
+  let lastSyncError = '';
+  let lastCloudCheck = 0;
+
+  function saveSyncMeta() {
+    try {
+      localStorage.setItem(SYNC_META_KEY, JSON.stringify(syncMeta));
+    } catch (err) {
+      // 忽略存储异常，页面数据本身仍会尝试保存
+    }
+  }
+  saveSyncMeta();
+
+  function getCloudToken() {
+    try {
+      return (localStorage.getItem(SYNC_TOKEN_KEY) || '').trim();
+    } catch (err) {
+      return '';
+    }
+  }
+  function setCloudToken(token) {
+    try {
+      if (token) localStorage.setItem(SYNC_TOKEN_KEY, token);
+      else localStorage.removeItem(SYNC_TOKEN_KEY);
+      return true;
+    } catch (err) {
+      return false;
+    }
+  }
+
+  function markLocalChange() {
+    syncMeta.updatedAt = Date.now();
+    syncMeta.dirty = true;
+    saveSyncMeta();
+    updateSyncUI();
+  }
+
+  function encodeBase64Utf8(str) {
+    const bytes = new TextEncoder().encode(str);
+    let binary = '';
+    const chunk = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunk) {
+      binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+    }
+    return btoa(binary);
+  }
+  function decodeBase64Utf8(b64) {
+    const binary = atob(String(b64 || '').replace(/\s+/g, ''));
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    return new TextDecoder().decode(bytes);
+  }
+
+  function parseEnvelope(env) {
+    if (!env || typeof env !== 'object' || Array.isArray(env)) {
+      return { hasData: false, updatedAt: 0, data: null };
+    }
+    if (env.data && typeof env.data === 'object' && !Array.isArray(env.data)) {
+      return {
+        hasData: true,
+        updatedAt: Number(env.updatedAt) || 0,
+        data: mergeShape(DEFAULT_DATA, env.data)
+      };
+    }
+    if (env.version != null && env.data == null) {
+      return { hasData: false, updatedAt: Number(env.updatedAt) || 0, data: null };
+    }
+    // 兼容直接导出的简历 JSON（没有外层信封）
+    if ('profile' in env || 'academics' in env || 'evaluation' in env || 'strengths' in env || 'life' in env) {
+      return {
+        hasData: true,
+        updatedAt: Number(env.updatedAt) || 0,
+        data: mergeShape(DEFAULT_DATA, env)
+      };
+    }
+    return { hasData: false, updatedAt: 0, data: null };
+  }
+
+  function syncErrorText(err) {
+    const msg = String((err && err.message) || '');
+    if (msg === 'network') return '网络不可用，请检查网络后重试';
+    if (msg === 'http-401' || msg === 'http-403') return 'GitHub 令牌无效，或没有该数据仓库的读写权限';
+    if (msg === 'http-404') return '找不到数据仓库，或令牌无权访问';
+    if (msg === 'http-409') return '云端刚被其他设备修改，请再试一次';
+    if (msg === 'http-422') return '数据未被 GitHub 接受，请稍后重试';
+    if (msg === 'http-429') return 'GitHub 请求太频繁，请稍后再试';
+    if (msg.indexOf('http-5') === 0) return 'GitHub 服务暂时不可用，请稍后再试';
+    return '同步失败，请检查网络后重试';
+  }
+
+  function cloudContentsApi() {
+    return `https://api.github.com/repos/${CLOUD.owner}/${CLOUD.repo}/contents/${CLOUD.path}`;
+  }
+
+  async function fetchCloudRaw() {
+    const url = `https://raw.githubusercontent.com/${CLOUD.owner}/${CLOUD.repo}/${CLOUD.branch}/${CLOUD.path}`;
+    let res;
+    try {
+      res = await fetch(`${url}?t=${Date.now()}`, { cache: 'no-store' });
+    } catch (err) {
+      throw new Error('network');
+    }
+    if (res.status === 404) return { exists: false, sha: '', envelope: null, text: '' };
+    if (!res.ok) throw new Error('http-' + res.status);
+    const text = await res.text();
+    let envelope = null;
+    try {
+      envelope = JSON.parse(text);
+    } catch (err) {
+      envelope = null;
+    }
+    return { exists: true, sha: '', envelope, text };
+  }
+
+  async function fetchCloud(token) {
+    const headers = { Accept: 'application/vnd.github+json' };
+    if (token) headers.Authorization = `Bearer ${token}`;
+    let res;
+    try {
+      res = await fetch(`${cloudContentsApi()}?ref=${encodeURIComponent(CLOUD.branch)}&t=${Date.now()}`, {
+        headers,
+        cache: 'no-store'
+      });
+    } catch (err) {
+      throw new Error('network');
+    }
+    if (res.status === 404) return { exists: false, sha: '', envelope: null, text: '' };
+    if (!res.ok) {
+      // 匿名读取被限流时退回 raw.githubusercontent.com
+      if (!token && (res.status === 403 || res.status === 429)) return fetchCloudRaw();
+      throw new Error('http-' + res.status);
+    }
+    let info;
+    try {
+      info = await res.json();
+    } catch (err) {
+      throw new Error('bad-json');
+    }
+    let text = '';
+    if (typeof info.content === 'string' && info.encoding === 'base64') {
+      text = decodeBase64Utf8(info.content);
+    } else {
+      // 超过 1 MB 时 Contents API 不返回内容，改读 raw
+      const raw = await fetchCloudRaw();
+      if (!raw.exists) return { exists: false, sha: info.sha || '', envelope: null, text: '' };
+      text = raw.text;
+    }
+    let envelope = null;
+    try {
+      envelope = JSON.parse(text);
+    } catch (err) {
+      envelope = null;
+    }
+    return { exists: true, sha: info.sha || '', envelope, text };
+  }
+
+  function applyRemote(result) {
+    const parsed = parseEnvelope(result && result.envelope);
+    if (!parsed.hasData) return false;
+    const same = JSON.stringify(parsed.data) === JSON.stringify(data);
+    data = parsed.data;
+    syncMeta.updatedAt = parsed.updatedAt || Date.now();
+    syncMeta.dirty = false;
+    if (result.sha) syncMeta.sha = result.sha;
+    syncMeta.syncedAt = Date.now();
+    saveSyncMeta();
+    saveData();
+    if (!same) {
+      renderAll();
+      if (editorOpen) reopenEditorBody();
+    }
+    updateSyncUI();
+    return true;
+  }
+
+  async function pushCloud(token) {
+    if (!token) return false;
+    if (pushing) {
+      pushAgain = true;
+      return false;
+    }
+    pushing = true;
+    lastSyncError = '';
+    updateSyncUI();
+    try {
+      const remote = await fetchCloud(token);
+      if (remote.exists) {
+        const parsed = parseEnvelope(remote.envelope);
+        if (parsed.hasData && parsed.updatedAt > syncMeta.updatedAt) {
+          applyRemote(remote);
+          toast('云端有更新的内容，已更新到本机');
+          return true;
+        }
+      }
+      const beforeSent = syncMeta.updatedAt;
+      const sentAt = beforeSent || Date.now();
+      const payload = { version: 1, updatedAt: sentAt, data };
+      const body = {
+        message: 'Update resume data',
+        content: encodeBase64Utf8(JSON.stringify(payload)),
+        branch: CLOUD.branch
+      };
+      if (remote.exists && remote.sha) body.sha = remote.sha;
+      let res;
+      try {
+        res = await fetch(cloudContentsApi(), {
+          method: 'PUT',
+          headers: {
+            Accept: 'application/vnd.github+json',
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify(body),
+          cache: 'no-store'
+        });
+      } catch (err) {
+        throw new Error('network');
+      }
+      if (!res.ok) throw new Error('http-' + res.status);
+      let info = null;
+      try {
+        info = await res.json();
+      } catch (err) {
+        info = null;
+      }
+      if (info && info.content && info.content.sha) syncMeta.sha = info.content.sha;
+      if (syncMeta.updatedAt === beforeSent) {
+        syncMeta.updatedAt = sentAt;
+        syncMeta.dirty = false;
+      } else {
+        // 上传期间本机又有新修改，保留 dirty 让下一轮继续上传
+        syncMeta.dirty = true;
+      }
+      syncMeta.syncedAt = Date.now();
+      saveSyncMeta();
+      lastSyncError = '';
+      toast('已同步到云端，手机刷新即可看到');
+      return true;
+    } catch (err) {
+      lastSyncError = syncErrorText(err);
+      return false;
+    } finally {
+      pushing = false;
+      updateSyncUI();
+      if (pushAgain) {
+        pushAgain = false;
+        if (syncMeta.dirty && getCloudToken()) {
+          clearTimeout(pushTimer);
+          pushTimer = setTimeout(() => {
+            pushTimer = null;
+            if (syncMeta.dirty && getCloudToken()) pushCloud(getCloudToken());
+          }, 700);
+        }
+      }
+    }
+  }
+
+  function scheduleCloudPush() {
+    if (!syncMeta.dirty || !getCloudToken()) {
+      updateSyncUI();
+      return;
+    }
+    clearTimeout(pushTimer);
+    pushTimer = setTimeout(() => {
+      pushTimer = null;
+      if (syncMeta.dirty && getCloudToken()) pushCloud(getCloudToken());
+    }, 1800);
+  }
+
+  function syncState() {
+    const token = getCloudToken();
+    if (cloudBusy || pushing) return { cls: '', text: '正在与 GitHub 同步…' };
+    if (!token) {
+      if (syncMeta.dirty) {
+        return {
+          cls: 'warn',
+          text: '未连接云同步：修改只保存在这台设备的浏览器里。请粘贴 GitHub 令牌并点「连接并同步」，手机才能看到。'
+        };
+      }
+      return {
+        cls: '',
+        text: '未连接云同步：手机上无需令牌即可查看云端最新内容；编辑设备连接一次后即可自动同步。'
+      };
+    }
+    if (lastSyncError) return { cls: 'error', text: '同步失败：' + lastSyncError };
+    if (syncMeta.dirty) return { cls: 'warn', text: '已连接 GitHub · 有修改等待同步' };
+    const when = syncMeta.syncedAt
+      ? new Date(syncMeta.syncedAt).toLocaleString('zh-CN', { hour12: false })
+      : '';
+    return { cls: 'ok', text: '已连接 GitHub · 已同步' + (when ? '（' + when + '）' : '') };
+  }
+
+  function cloudHintText() {
+    if (!getCloudToken()) {
+      return '当前内容只保存在这台设备的浏览器里。在底部点「云同步」连接一次后，电脑和手机即可自动同步。';
+    }
+    if (lastSyncError) {
+      return '云同步失败：' + lastSyncError + '。网络恢复后可点「云同步」里的「立即同步」重试。';
+    }
+    return '云同步已连接：修改会自动上传到你的 GitHub 数据仓库，手机刷新或切回页面即可看到。';
+  }
+
+  function updateSyncUI() {
+    const statusEl = $('#syncStatus');
+    if (statusEl) {
+      const state = syncState();
+      statusEl.className = 'sync-status' + (state.cls ? ' ' + state.cls : '');
+      statusEl.textContent = state.text;
+    }
+    const hintEl = $('#cloudHint');
+    if (hintEl) hintEl.textContent = cloudHintText();
+    const connectBtn = $('#syncConnect');
+    if (connectBtn) connectBtn.disabled = cloudBusy;
+    const nowBtn = $('#syncNow');
+    if (nowBtn) nowBtn.disabled = cloudBusy || pushing;
+    const disconnectBtn = $('#syncDisconnect');
+    if (disconnectBtn) disconnectBtn.style.display = getCloudToken() ? '' : 'none';
+  }
+
+  function setSyncError(msg) {
+    const el = $('#syncError');
+    if (el) el.textContent = msg || '';
+  }
+
+  function openSyncModal() {
+    const modal = $('#syncModal');
+    if (!modal) return;
+    lastSyncError = '';
+    const input = $('#syncToken');
+    if (input) {
+      input.value = '';
+      input.placeholder = getCloudToken()
+        ? '已保存令牌（留空表示保持不变）'
+        : '粘贴 GitHub Token（ghp_ 或 github_pat_ 开头）';
+    }
+    setSyncError('');
+    updateSyncUI();
+    modal.classList.add('open');
+    if (!getCloudToken() && input) input.focus();
+  }
+
+  function closeSyncModal() {
+    const modal = $('#syncModal');
+    if (modal) modal.classList.remove('open');
+  }
+
+  async function connectCloud() {
+    if (cloudBusy) return;
+    const input = $('#syncToken');
+    const token = ((input && input.value) || '').trim() || getCloudToken();
+    if (!token) {
+      setSyncError('请先粘贴 GitHub 访问令牌。');
+      if (input) input.focus();
+      return;
+    }
+    cloudBusy = true;
+    lastSyncError = '';
+    setSyncError('');
+    updateSyncUI();
+    try {
+      const res = await fetchCloud(token);
+      if (!setCloudToken(token)) {
+        setSyncError('令牌保存失败：浏览器本地存储不可用。');
+        return;
+      }
+      if (input) input.value = '';
+      const parsed = res.exists ? parseEnvelope(res.envelope) : { hasData: false, updatedAt: 0, data: null };
+      if (!parsed.hasData) {
+        if (!isDefaultData(data) || syncMeta.dirty) {
+          syncMeta.updatedAt = syncMeta.updatedAt || Date.now();
+          syncMeta.dirty = true;
+          saveSyncMeta();
+          await pushCloud(token);
+          if (lastSyncError) setSyncError(lastSyncError);
+        } else {
+          toast('已连接云同步');
+        }
+      } else {
+        const localUpd = syncMeta.updatedAt || 0;
+        const remoteUpd = parsed.updatedAt || 0;
+        if (localUpd > remoteUpd) {
+          syncMeta.dirty = true;
+          saveSyncMeta();
+          await pushCloud(token);
+          if (lastSyncError) setSyncError(lastSyncError);
+        } else {
+          applyRemote(res);
+          toast('已连接，并载入云端最新内容');
+        }
+      }
+    } catch (err) {
+      setSyncError(syncErrorText(err));
+    } finally {
+      cloudBusy = false;
+      updateSyncUI();
+    }
+  }
+
+  async function syncNow() {
+    if (cloudBusy || pushing) return;
+    const token = getCloudToken();
+    if (!token) {
+      setSyncError('尚未连接云同步：请先粘贴 GitHub 访问令牌并点「连接并同步」。');
+      return;
+    }
+    cloudBusy = true;
+    lastSyncError = '';
+    setSyncError('');
+    updateSyncUI();
+    try {
+      if (syncMeta.dirty) {
+        await pushCloud(token);
+        if (lastSyncError) setSyncError(lastSyncError);
+      } else {
+        const res = await fetchCloud(token);
+        const parsed = res.exists ? parseEnvelope(res.envelope) : null;
+        if (parsed && parsed.hasData) {
+          if (parsed.updatedAt > syncMeta.updatedAt) {
+            applyRemote(res);
+            toast('已同步云端最新内容');
+          } else {
+            if (res.sha) syncMeta.sha = res.sha;
+            syncMeta.syncedAt = Date.now();
+            saveSyncMeta();
+            toast('已是最新');
+          }
+        } else {
+          toast('云端还没有数据');
+        }
+      }
+    } catch (err) {
+      lastSyncError = syncErrorText(err);
+      setSyncError(lastSyncError);
+    } finally {
+      cloudBusy = false;
+      updateSyncUI();
+    }
+  }
+
+  function disconnectCloud() {
+    setCloudToken('');
+    clearTimeout(pushTimer);
+    pushTimer = null;
+    lastSyncError = '';
+    setSyncError('');
+    toast('已断开云同步（云端数据仍然保留）');
+    updateSyncUI();
+  }
+
+  async function initCloudSync() {
+    const token = getCloudToken();
+    try {
+      if (token && syncMeta.dirty) {
+        await pushCloud(token);
+        return;
+      }
+      const res = await fetchCloud(token || null);
+      if (!res.exists) {
+        updateSyncUI();
+        return;
+      }
+      const parsed = parseEnvelope(res.envelope);
+      if (!parsed.hasData) {
+        updateSyncUI();
+        return;
+      }
+      const remoteUpd = parsed.updatedAt || 0;
+      if (!editorOpen && isDefaultData(data) && !syncMeta.dirty) {
+        applyRemote(res);
+        return;
+      }
+      if (!editorOpen && remoteUpd > syncMeta.updatedAt) {
+        applyRemote(res);
+        return;
+      }
+      if (res.sha) syncMeta.sha = res.sha;
+      if (token && !syncMeta.dirty) syncMeta.syncedAt = Date.now();
+      saveSyncMeta();
+      if (syncMeta.dirty && token) scheduleCloudPush();
+    } catch (err) {
+      if (token) lastSyncError = syncErrorText(err);
+    } finally {
+      updateSyncUI();
+    }
+  }
+
+  async function refreshCloudFromServer() {
+    if (document.hidden || editorOpen) return;
+    // 已连接且有本机未上传的修改时，先不覆盖本机，由自动上传处理
+    if (syncMeta.dirty && getCloudToken()) return;
+    const modal = $('#syncModal');
+    if (modal && modal.classList.contains('open')) return;
+    const now = Date.now();
+    if (now - lastCloudCheck < 15000) return;
+    lastCloudCheck = now;
+    try {
+      const res = await fetchCloud(getCloudToken() || null);
+      if (!res.exists) return;
+      const parsed = parseEnvelope(res.envelope);
+      if (!parsed.hasData) return;
+      if (editorOpen) return;
+      if (syncMeta.dirty && getCloudToken()) return;
+      if ((parsed.updatedAt || 0) > syncMeta.updatedAt) {
+        applyRemote(res);
+        toast('已同步云端最新内容');
+      }
+    } catch (err) {
+      // 后台刷新失败不打扰阅读
     }
   }
 
@@ -820,7 +1385,7 @@
                 ${inputField('标题', `life.entries.${i}.title`, '海边日落')}
               </div>
               ${textareaField('内容', `life.entries.${i}.desc`, '写几句当时的心情与故事…', 3)}
-              ${imageField('配图（可选）', `life.entries.${i}.image`, '图片会自动压缩后保存在浏览器本地。')}
+              ${imageField('配图（可选）', `life.entries.${i}.image`, '图片会压缩后保存在本地，连接云同步后也会随数据上传。')}
             </div>`
           )
           .join('')
@@ -895,7 +1460,7 @@
         </div>
       </section>
 
-      <p class="hint">所有内容都只保存在当前浏览器本地（localStorage），不会上传到任何服务器。定期点击底部「导出数据」备份，换设备时用「导入数据」恢复。</p>
+      <p class="hint" id="cloudHint">${esc(cloudHintText())}</p>
     `;
   }
 
@@ -1148,6 +1713,7 @@
           throw new Error('bad-format');
         }
         data = mergeShape(DEFAULT_DATA, incoming);
+        markLocalChange();
         saveData();
         renderAll();
         if (editorOpen) reopenEditorBody();
@@ -1229,6 +1795,7 @@
     btn.dataset.confirm = '';
     btn.textContent = btn.dataset.label || '清空所有';
     data = clone(DEFAULT_DATA);
+    markLocalChange();
     saveData();
     renderAll();
     renderEditor();
@@ -1261,6 +1828,9 @@
         case 'close-editor':
           e.preventDefault();
           closeEditor();
+          break;
+        case 'open-sync':
+          openSyncModal();
           break;
         case 'export':
           exportData();
@@ -1318,6 +1888,7 @@
       compressImage(file)
         .then((dataUrl) => {
           setByPath(data, path, dataUrl);
+          markLocalChange();
           saveData();
           renderAll();
           reopenEditorBody();
@@ -1354,11 +1925,33 @@
       if (errEl.textContent) errEl.textContent = '';
     });
 
+    /* 云同步弹窗 */
+    const syncModal = $('#syncModal');
+    $('#syncConnect').addEventListener('click', connectCloud);
+    $('#syncCancel').addEventListener('click', closeSyncModal);
+    $('#syncNow').addEventListener('click', syncNow);
+    $('#syncDisconnect').addEventListener('click', disconnectCloud);
+    syncModal.addEventListener('click', (e) => {
+      if (e.target === syncModal) closeSyncModal();
+    });
+    $('#syncToken').addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        connectCloud();
+      }
+    });
+    $('#syncToken').addEventListener('input', () => {
+      const errEl = $('#syncError');
+      if (errEl.textContent) errEl.textContent = '';
+    });
+
     document.addEventListener('keydown', (e) => {
       if (e.key !== 'Escape') return;
       const navEl = $('#nav');
       const navMenuBtn = navEl ? navEl.querySelector('.nav__menu') : null;
-      if (lockModal.classList.contains('open')) {
+      if (syncModal.classList.contains('open')) {
+        closeSyncModal();
+      } else if (lockModal.classList.contains('open')) {
         closeLockModal();
       } else if (editorOpen) {
         closeEditor();
@@ -1396,6 +1989,19 @@
 
     window.addEventListener('beforeunload', () => {
       saveData();
+    });
+
+    /* 手机切回页面 / 电脑切回标签页时拉取云端最新内容 */
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) refreshCloudFromServer();
+    });
+    window.addEventListener('focus', () => {
+      refreshCloudFromServer();
+    });
+    window.addEventListener('online', () => {
+      lastCloudCheck = 0;
+      if (getCloudToken() && syncMeta.dirty) scheduleCloudPush();
+      else refreshCloudFromServer();
     });
   }
 
@@ -1956,4 +2562,5 @@
   bindEvents();
   initEffects();
   initStarfield();
+  initCloudSync();
 })();
