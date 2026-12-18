@@ -1,0 +1,250 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="theme-color" content="#05060c">
+  <meta name="description" content="个人简历 · 基本信息、学习成绩、综合评价、兴趣特长与生活记录">
+  <title>个人简历 · Resume</title>
+  <link rel="stylesheet" href="css/style.css?v=4">
+</head>
+<body>
+
+  <!-- 开场加载 -->
+  <div class="preloader" id="preloader" aria-hidden="true">
+    <div class="preloader__inner">
+      <div class="preloader__mark">CV</div>
+      <div class="preloader__bar"><span></span></div>
+      <p class="preloader__text">正在装订你的故事 · Presenting your story</p>
+    </div>
+  </div>
+
+  <!-- 背景层 -->
+  <div class="bg-aurora" aria-hidden="true"></div>
+  <div class="bg-grid" aria-hidden="true"></div>
+  <canvas class="bg-stars" id="starfield" aria-hidden="true"></canvas>
+  <div class="bg-noise" aria-hidden="true"></div>
+
+  <!-- 自定义光标光晕 -->
+  <div class="cursor" id="cursor" aria-hidden="true"></div>
+
+  <!-- 页面滚动进度 -->
+  <div class="scroll-progress" id="scrollProgress" aria-hidden="true"></div>
+
+  <!-- 顶部导航 -->
+  <header class="nav" id="nav">
+    <div class="nav__inner">
+      <a class="nav__brand" href="#home" aria-label="回到顶部">
+        <span class="nav__logo">CV</span>
+        <span class="nav__name" id="navName">个人简历</span>
+      </a>
+      <nav class="nav__links" id="navLinks" aria-label="页面导航">
+        <a href="#home" data-nav="home" class="active">基本信息</a>
+        <a href="#academics" data-nav="academics">学习成绩</a>
+        <a href="#evaluation" data-nav="evaluation">综合评价</a>
+        <a href="#strengths" data-nav="strengths">兴趣特长</a>
+        <a href="#life" data-nav="life">生活记录</a>
+      </nav>
+      <div class="nav__actions">
+        <button class="nav__menu" type="button" data-action="toggle-nav" aria-label="打开导航菜单" aria-expanded="false" aria-controls="navLinks">
+          <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+        </button>
+        <button class="nav__edit" type="button" data-action="request-edit">
+          <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg>
+          <span>编辑</span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <!-- 概览 / 首屏 -->
+    <section class="hero" id="home">
+      <div class="container">
+        <div class="hero__grid">
+          <div class="hero__text">
+            <p class="eyebrow">Personal Resume · 2026</p>
+            <h1 class="hero__name ghost" id="heroName">你的名字</h1>
+            <p class="hero__tagline" id="heroTagline"></p>
+            <div class="hero__chips" id="heroChips"></div>
+            <div class="hero__contacts" id="heroContacts"></div>
+            <p class="hero__motto" id="heroMotto" hidden></p>
+            <div class="hero__actions">
+              <a class="btn btn--primary" href="#academics">
+                浏览简历
+                <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M6 13l6 6 6-6"/></svg>
+              </a>
+              <button class="btn btn--ghost" type="button" data-action="request-edit">
+                <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h4L20 8l-4-4L4 16v4Z"/></svg>
+                编辑我的简历
+              </button>
+            </div>
+          </div>
+
+          <div class="hero__visual" aria-hidden="true">
+            <div class="orbit orbit--1"></div>
+            <div class="orbit orbit--2"></div>
+            <div class="avatar">
+              <div class="avatar__ring"></div>
+              <div class="avatar__core" id="avatarCore"></div>
+            </div>
+            <div class="float-chip float-chip--a">GPA <b id="floatGpa">--</b></div>
+            <div class="float-chip float-chip--b">排名 <b id="floatRank">--</b></div>
+          </div>
+        </div>
+      </div>
+      <a class="scroll-hint" href="#academics" aria-label="向下滚动">
+        <span class="scroll-hint__line"></span>
+        <span>SCROLL</span>
+      </a>
+    </section>
+
+    <!-- 数据概览 -->
+    <section class="stats-band">
+      <div class="container">
+        <div class="stats reveal" id="stats"></div>
+      </div>
+    </section>
+
+    <!-- 01 学习成绩 -->
+    <section class="section" id="academics">
+      <div class="container">
+        <div class="sec-head reveal">
+          <span class="sec-no">01</span>
+          <h2 class="sec-title">学习成绩</h2>
+          <span class="sec-en">Academics</span>
+          <span class="sec-line"></span>
+        </div>
+
+        <div class="acad-grid">
+          <div class="card gpa-card reveal">
+            <div class="ring" id="gpaRing"></div>
+            <div class="acad-rank" id="acadRank" hidden></div>
+            <p class="acad-summary" id="acadSummary"></p>
+          </div>
+          <div class="card reveal">
+            <h3 class="card__title">课程成绩 <span>Courses</span></h3>
+            <div id="coursesList"></div>
+          </div>
+        </div>
+
+        <div class="card reveal" style="margin-top:22px">
+          <h3 class="card__title">荣誉与奖项 <span>Honors</span></h3>
+          <div id="honorsList"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 02 综合评价 -->
+    <section class="section" id="evaluation">
+      <div class="container">
+        <div class="sec-head reveal">
+          <span class="sec-no">02</span>
+          <h2 class="sec-title">综合评价</h2>
+          <span class="sec-en">Evaluation</span>
+          <span class="sec-line"></span>
+        </div>
+        <div class="card eval-card reveal">
+          <div class="eval-quote" aria-hidden="true">“</div>
+          <p class="eval-text ghost" id="evalText"></p>
+          <div class="eval-tags" id="evalTags"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 03 兴趣特长 -->
+    <section class="section" id="strengths">
+      <div class="container">
+        <div class="sec-head reveal">
+          <span class="sec-no">03</span>
+          <h2 class="sec-title">兴趣特长</h2>
+          <span class="sec-en">Strengths</span>
+          <span class="sec-line"></span>
+        </div>
+        <div class="strength-grid">
+          <div class="card reveal">
+            <h3 class="card__title">兴趣与特长 <span>Interests</span></h3>
+            <p id="strengthIntro"></p>
+            <div class="chips" id="strengthTags"></div>
+          </div>
+          <div class="card reveal">
+            <h3 class="card__title">技能熟练度 <span>Skills</span></h3>
+            <div id="skillsList"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 04 生活记录 -->
+    <section class="section" id="life">
+      <div class="container">
+        <div class="sec-head reveal">
+          <span class="sec-no">04</span>
+          <h2 class="sec-title">生活记录</h2>
+          <span class="sec-en">Life &amp; Moments</span>
+          <span class="sec-line"></span>
+        </div>
+        <p class="life-intro" id="lifeIntro" hidden></p>
+        <div class="life-grid" id="lifeGrid"></div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="container footer__inner">
+      <div class="footer__brand">
+        <span class="nav__logo">CV</span>
+        <span>个人简历 · 仅本人可编辑</span>
+      </div>
+      <div class="footer__meta">
+        © 2026 <span id="footerName"></span>
+        <a href="#home">回到顶部 ↑</a>
+      </div>
+    </div>
+  </footer>
+
+  <!-- 编辑抽屉 -->
+  <div class="editor-backdrop" id="editorBackdrop" aria-hidden="true"></div>
+  <aside class="editor" id="editor" aria-hidden="true" aria-label="编辑简历">
+    <div class="editor__head">
+      <div>
+        <p class="eyebrow">Editor</p>
+        <h3>编辑简历</h3>
+      </div>
+      <button class="icon-btn" type="button" data-action="close-editor" aria-label="关闭编辑">
+        <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>
+      </button>
+    </div>
+    <div class="editor__body" id="editorBody"></div>
+    <div class="editor__foot">
+      <button type="button" data-action="export">导出数据</button>
+      <button type="button" data-action="import">导入数据</button>
+      <button type="button" data-action="change-password">修改密码</button>
+      <button type="button" class="danger" data-action="reset">清空所有</button>
+      <button type="button" class="primary" data-action="close-editor">完成</button>
+      <input type="file" id="importFile" accept="application/json,.json" hidden>
+    </div>
+  </aside>
+
+  <!-- 密码弹窗 -->
+  <div class="modal" id="lockModal" role="dialog" aria-modal="true" aria-labelledby="lockTitle">
+    <div class="modal__card">
+      <div class="modal__icon">
+        <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg>
+      </div>
+      <h3 class="modal__title" id="lockTitle">解锁编辑</h3>
+      <p class="modal__desc" id="lockDesc"></p>
+      <div id="lockFields"></div>
+      <p class="modal__error" id="lockError" role="alert"></p>
+      <div class="modal__actions">
+        <button class="btn btn--ghost btn--sm" type="button" id="lockCancel">取消</button>
+        <button class="btn btn--primary btn--sm" type="button" id="lockSubmit">解锁</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+  <script src="js/main.js?v=4"></script>
+</body>
+</html>
