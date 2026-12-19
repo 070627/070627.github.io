@@ -1,8 +1,9 @@
 /* ============================================================
    个人简历 · Resume
-   纯前端 / 零依赖 / 本地数据
+   纯前端 / 零依赖 / 本地优先 + GitHub 云同步
    数据保存在 localStorage：resume_site_data_v1
-   编辑密码保存在 localStorage：resume_site_lock_v1（仅前端校验）
+   编辑密码的加盐哈希保存在 localStorage：resume_site_lock_v1，
+   并随 data.json 的 lock 字段同步到云端（仅前端校验，不保存明文）
    ============================================================ */
 (function () {
   'use strict';
@@ -251,6 +252,32 @@
   let cloudBusy = false;
   let lastSyncError = '';
   let lastCloudCheck = 0;
+  const cloudSnapshot = { checked: false, hasData: false, hasLock: false };
+
+  function sanitizeLock(lock) {
+    if (!lock || typeof lock !== 'object' || Array.isArray(lock)) return null;
+    const salt = typeof lock.salt === 'string' ? lock.salt.trim() : '';
+    const hash = typeof lock.hash === 'string' ? lock.hash.trim() : '';
+    if (!salt || !hash) return null;
+    return { salt, hash };
+  }
+
+  function sameLock(a, b) {
+    return !!(a && b && a.salt === b.salt && a.hash === b.hash);
+  }
+
+  function recordCloudSnapshot(parsed) {
+    cloudSnapshot.checked = true;
+    cloudSnapshot.hasData = !!(parsed && parsed.hasData);
+    cloudSnapshot.hasLock = !!(parsed && parsed.hasLock);
+  }
+
+  /* 云端有密码时，云端永远优先：自动覆盖本机缓存，保证所有设备统一 */
+  function adoptCloudLock(parsed) {
+    if (!parsed || !parsed.hasLock) return false;
+    if (sameLock(parsed.lock, getLock())) return false;
+    return setLock(parsed.lock);
+  }
 
   function saveSyncMeta() {
     try {
@@ -303,27 +330,32 @@
 
   function parseEnvelope(env) {
     if (!env || typeof env !== 'object' || Array.isArray(env)) {
-      return { hasData: false, updatedAt: 0, data: null };
+      return { hasData: false, updatedAt: 0, data: null, lock: null, hasLock: false };
     }
+    const lock = sanitizeLock(env.lock);
     if (env.data && typeof env.data === 'object' && !Array.isArray(env.data)) {
       return {
         hasData: true,
         updatedAt: Number(env.updatedAt) || 0,
-        data: mergeShape(DEFAULT_DATA, env.data)
+        data: mergeShape(DEFAULT_DATA, env.data),
+        lock,
+        hasLock: !!lock
       };
     }
     if (env.version != null && env.data == null) {
-      return { hasData: false, updatedAt: Number(env.updatedAt) || 0, data: null };
+      return { hasData: false, updatedAt: Number(env.updatedAt) || 0, data: null, lock, hasLock: !!lock };
     }
     // 兼容直接导出的简历 JSON（没有外层信封）
     if ('profile' in env || 'academics' in env || 'evaluation' in env || 'strengths' in env || 'life' in env) {
       return {
         hasData: true,
         updatedAt: Number(env.updatedAt) || 0,
-        data: mergeShape(DEFAULT_DATA, env)
+        data: mergeShape(DEFAULT_DATA, env),
+        lock: null,
+        hasLock: false
       };
     }
-    return { hasData: false, updatedAt: 0, data: null };
+    return { hasData: false, updatedAt: 0, data: null, lock: null, hasLock: false };
   }
 
   function syncErrorText(err) {
@@ -406,7 +438,12 @@
 
   function applyRemote(result) {
     const parsed = parseEnvelope(result && result.envelope);
-    if (!parsed.hasData) return false;
+    recordCloudSnapshot(parsed);
+    adoptCloudLock(parsed);
+    if (!parsed.hasData) {
+      updateSyncUI();
+      return false;
+    }
     const same = JSON.stringify(parsed.data) === JSON.stringify(data);
     data = parsed.data;
     syncMeta.updatedAt = parsed.updatedAt || Date.now();
@@ -434,19 +471,34 @@
     updateSyncUI();
     try {
       const remote = await fetchCloud(token);
+      let parsed = null;
       if (remote.exists) {
-        const parsed = parseEnvelope(remote.envelope);
+        parsed = parseEnvelope(remote.envelope);
+        recordCloudSnapshot(parsed);
+        if (parsed.hasLock) adoptCloudLock(parsed);
         if (parsed.hasData && parsed.updatedAt > syncMeta.updatedAt) {
           applyRemote(remote);
           toast('云端有更新的内容，已更新到本机');
-          return true;
+          // 云端还没有密码而本机有密码时，继续把本机密码补传上云
+          if (!parsed.hasLock && getLock()) {
+            // 不提前返回，落到底部继续上传（数据已是云端最新）
+          } else {
+            return true;
+          }
         }
       }
+      // 云端已有密码就沿用云端密码（绝不用旧设备的本机密码覆盖云端）；
+      // 云端还没有密码而本机有，则把本机密码作为初始密码补传上去。
+      const remoteLock = parsed && parsed.hasLock ? parsed.lock : null;
+      const localLock = getLock();
+      if (remoteLock) adoptCloudLock({ hasLock: true, lock: remoteLock });
+      const uploadLock = remoteLock || localLock || null;
       const beforeSent = syncMeta.updatedAt;
       const sentAt = beforeSent || Date.now();
-      const payload = { version: 1, updatedAt: sentAt, data };
+      const payload = { version: 2, updatedAt: sentAt, data };
+      if (uploadLock) payload.lock = uploadLock;
       const body = {
-        message: 'Update resume data',
+        message: uploadLock && !remoteLock ? 'Sync edit password' : 'Update resume data',
         content: encodeBase64Utf8(JSON.stringify(payload)),
         branch: CLOUD.branch
       };
@@ -483,12 +535,101 @@
       }
       syncMeta.syncedAt = Date.now();
       saveSyncMeta();
+      recordCloudSnapshot({ hasData: true, hasLock: !!uploadLock });
       lastSyncError = '';
       toast('已同步到云端，手机刷新即可看到');
       return true;
     } catch (err) {
       lastSyncError = syncErrorText(err);
       return false;
+    } finally {
+      pushing = false;
+      updateSyncUI();
+      if (pushAgain) {
+        pushAgain = false;
+        if (syncMeta.dirty && getCloudToken()) {
+          clearTimeout(pushTimer);
+          pushTimer = setTimeout(() => {
+            pushTimer = null;
+            if (syncMeta.dirty && getCloudToken()) pushCloud(getCloudToken());
+          }, 700);
+        }
+      }
+    }
+  }
+
+  /* 修改密码专用：先在云端校验旧密码没有被别的设备改走，再写入新密码哈希 */
+  async function changeCloudLock(token, newLock, oldLock) {
+    if (!token) throw new Error('no-token');
+    clearTimeout(pushTimer);
+    pushTimer = null;
+    let waited = 0;
+    while (pushing && waited < 8000) {
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      waited += 150;
+    }
+    if (pushing) throw new Error('busy');
+    pushing = true;
+    try {
+      const remote = await fetchCloud(token);
+      let parsed = null;
+      if (remote.exists) {
+        parsed = parseEnvelope(remote.envelope);
+        recordCloudSnapshot(parsed);
+        if (parsed.hasLock && !sameLock(parsed.lock, oldLock)) throw new Error('lock-conflict');
+        if (parsed.hasData && parsed.updatedAt > syncMeta.updatedAt) throw new Error('cloud-newer');
+      } else {
+        recordCloudSnapshot({ hasData: false, hasLock: false });
+      }
+      const beforeSent = syncMeta.updatedAt;
+      const sentAt = beforeSent || Date.now();
+      const payload = { version: 2, updatedAt: sentAt, data, lock: newLock };
+      const body = {
+        message: 'Update edit password',
+        content: encodeBase64Utf8(JSON.stringify(payload)),
+        branch: CLOUD.branch
+      };
+      if (remote.exists && remote.sha) body.sha = remote.sha;
+      let res;
+      try {
+        res = await fetch(cloudContentsApi(), {
+          method: 'PUT',
+          headers: {
+            Accept: 'application/vnd.github+json',
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify(body),
+          cache: 'no-store'
+        });
+      } catch (err) {
+        throw new Error('network');
+      }
+      if (!res.ok) throw new Error('http-' + res.status);
+      let info = null;
+      try {
+        info = await res.json();
+      } catch (err) {
+        info = null;
+      }
+      if (info && info.content && info.content.sha) syncMeta.sha = info.content.sha;
+      if (syncMeta.updatedAt === beforeSent) {
+        syncMeta.updatedAt = sentAt;
+        syncMeta.dirty = false;
+      } else {
+        syncMeta.dirty = true;
+      }
+      syncMeta.syncedAt = Date.now();
+      saveSyncMeta();
+      recordCloudSnapshot({ hasData: true, hasLock: true });
+      lastSyncError = '';
+      return true;
+    } catch (err) {
+      const msg = String((err && err.message) || '');
+      if (msg !== 'lock-conflict' && msg !== 'cloud-newer' && msg !== 'busy') {
+        lastSyncError = syncErrorText(err);
+      }
+      throw err;
     } finally {
       pushing = false;
       updateSyncUI();
@@ -614,14 +755,19 @@
         return;
       }
       if (input) input.value = '';
-      const parsed = res.exists ? parseEnvelope(res.envelope) : { hasData: false, updatedAt: 0, data: null };
+      const parsed = res.exists
+        ? parseEnvelope(res.envelope)
+        : { hasData: false, updatedAt: 0, data: null, lock: null, hasLock: false };
+      recordCloudSnapshot(parsed);
+      adoptCloudLock(parsed);
+      let shouldPush = false;
+      let applied = false;
       if (!parsed.hasData) {
-        if (!isDefaultData(data) || syncMeta.dirty) {
+        if (!isDefaultData(data) || syncMeta.dirty || getLock()) {
           syncMeta.updatedAt = syncMeta.updatedAt || Date.now();
           syncMeta.dirty = true;
           saveSyncMeta();
-          await pushCloud(token);
-          if (lastSyncError) setSyncError(lastSyncError);
+          shouldPush = true;
         } else {
           toast('已连接云同步');
         }
@@ -631,12 +777,24 @@
         if (localUpd > remoteUpd) {
           syncMeta.dirty = true;
           saveSyncMeta();
-          await pushCloud(token);
-          if (lastSyncError) setSyncError(lastSyncError);
+          shouldPush = true;
         } else {
           applyRemote(res);
-          toast('已连接，并载入云端最新内容');
+          applied = true;
+          if (getLock() && !parsed.hasLock) {
+            // 云端还没有密码：把本机密码补传上去，让所有设备统一
+            syncMeta.dirty = true;
+            saveSyncMeta();
+            shouldPush = true;
+          } else {
+            toast('已连接，并载入云端最新内容');
+          }
         }
+      }
+      if (shouldPush) {
+        await pushCloud(token);
+        if (lastSyncError) setSyncError(lastSyncError);
+        else if (!applied) toast('已连接云同步');
       }
     } catch (err) {
       setSyncError(syncErrorText(err));
@@ -664,6 +822,10 @@
       } else {
         const res = await fetchCloud(token);
         const parsed = res.exists ? parseEnvelope(res.envelope) : null;
+        if (parsed) {
+          recordCloudSnapshot(parsed);
+          adoptCloudLock(parsed);
+        }
         if (parsed && parsed.hasData) {
           if (parsed.updatedAt > syncMeta.updatedAt) {
             applyRemote(res);
@@ -675,7 +837,15 @@
             toast('已是最新');
           }
         } else {
-          toast('云端还没有数据');
+          toast('云端还没有简历数据');
+        }
+        // 云端没有密码、而本机有密码时，用「立即同步」把密码补传上云
+        if (getLock() && !(parsed && parsed.hasLock)) {
+          syncMeta.dirty = true;
+          saveSyncMeta();
+          const ok = await pushCloud(token);
+          if (!ok && lastSyncError) setSyncError(lastSyncError);
+          else if (ok) toast('已同步到云端，手机刷新即可看到');
         }
       }
     } catch (err) {
@@ -706,26 +876,35 @@
       }
       const res = await fetchCloud(token || null);
       if (!res.exists) {
+        recordCloudSnapshot({ hasData: false, hasLock: false });
+        // 云端文件不存在但有令牌和本机密码：创建文件并把密码带上去
+        if (token && getLock()) {
+          await pushCloud(token);
+          return;
+        }
         updateSyncUI();
         return;
       }
       const parsed = parseEnvelope(res.envelope);
-      if (!parsed.hasData) {
-        updateSyncUI();
+      recordCloudSnapshot(parsed);
+      adoptCloudLock(parsed);
+      if (parsed.hasData) {
+        const remoteUpd = parsed.updatedAt || 0;
+        if (!editorOpen && isDefaultData(data) && !syncMeta.dirty) {
+          applyRemote(res);
+        } else if (!editorOpen && remoteUpd > syncMeta.updatedAt) {
+          applyRemote(res);
+        } else {
+          if (res.sha) syncMeta.sha = res.sha;
+          if (token && !syncMeta.dirty) syncMeta.syncedAt = Date.now();
+          saveSyncMeta();
+        }
+      }
+      // 关键：电脑上已有旧版本地密码、云端还没有密码时，自动把本机密码补传到云端
+      if (token && getLock() && !parsed.hasLock) {
+        await pushCloud(token);
         return;
       }
-      const remoteUpd = parsed.updatedAt || 0;
-      if (!editorOpen && isDefaultData(data) && !syncMeta.dirty) {
-        applyRemote(res);
-        return;
-      }
-      if (!editorOpen && remoteUpd > syncMeta.updatedAt) {
-        applyRemote(res);
-        return;
-      }
-      if (res.sha) syncMeta.sha = res.sha;
-      if (token && !syncMeta.dirty) syncMeta.syncedAt = Date.now();
-      saveSyncMeta();
       if (syncMeta.dirty && token) scheduleCloudPush();
     } catch (err) {
       if (token) lastSyncError = syncErrorText(err);
@@ -734,21 +913,26 @@
     }
   }
 
-  async function refreshCloudFromServer() {
+  async function refreshCloudFromServer(force) {
     if (document.hidden || editorOpen) return;
     // 已连接且有本机未上传的修改时，先不覆盖本机，由自动上传处理
     if (syncMeta.dirty && getCloudToken()) return;
     const modal = $('#syncModal');
     if (modal && modal.classList.contains('open')) return;
     const now = Date.now();
-    if (now - lastCloudCheck < 15000) return;
+    if (!force && now - lastCloudCheck < 15000) return;
     lastCloudCheck = now;
     try {
       const res = await fetchCloud(getCloudToken() || null);
-      if (!res.exists) return;
+      if (!res.exists) {
+        recordCloudSnapshot({ hasData: false, hasLock: false });
+        return;
+      }
       const parsed = parseEnvelope(res.envelope);
-      if (!parsed.hasData) return;
+      recordCloudSnapshot(parsed);
+      adoptCloudLock(parsed);
       if (editorOpen) return;
+      if (!parsed.hasData) return;
       if (syncMeta.dirty && getCloudToken()) return;
       if ((parsed.updatedAt || 0) > syncMeta.updatedAt) {
         applyRemote(res);
@@ -1503,17 +1687,40 @@
     }
   }
 
-  function requestEdit() {
+  async function requestEdit() {
     if (editorOpen) return;
     if (unlocked) {
       openEditor();
       return;
     }
-    if (!getLock()) {
-      openLockModal('setup');
-    } else {
+    const lock = getLock();
+    if (lock) {
       openLockModal('verify');
+      return;
     }
+    // 本机还没有编辑密码：先确认云端是否已有密码，云端密码优先，绝不重新设置覆盖
+    if (!cloudSnapshot.checked) {
+      toast('正在读取云端编辑密码，请稍候再点一次…');
+      await refreshCloudFromServer(true);
+    }
+    if (getLock()) {
+      openLockModal('verify');
+      return;
+    }
+    if (cloudSnapshot.hasLock) {
+      toast('无法载入云端编辑密码，请刷新页面后重试');
+      refreshCloudFromServer(true);
+      return;
+    }
+    if (cloudSnapshot.hasData) {
+      openLockModal(
+        'notice',
+        '编辑密码尚未同步',
+        '云端已有简历内容，但还没有同步编辑密码。请先在你设置过密码的电脑上刷新本站，让电脑把密码同步到云端；之后所有设备都用同一个密码编辑。'
+      );
+      return;
+    }
+    openLockModal('setup');
   }
 
   /* ------------------------------------------------------------
@@ -1526,42 +1733,56 @@
     </div>`;
   }
 
-  function openLockModal(mode) {
+  function openLockModal(mode, customTitle, customDesc) {
     modalMode = mode;
-    const lock = getLock();
     const fields = $('#lockFields');
     const errEl = $('#lockError');
+    const submitBtn = $('#lockSubmit');
+    const cancelBtn = $('#lockCancel');
     errEl.textContent = '';
+    submitBtn.hidden = false;
+    submitBtn.disabled = false;
+    cancelBtn.textContent = '取消';
+    let submitText = '';
 
-    if (mode === 'setup') {
+    if (mode === 'notice') {
+      $('#lockTitle').textContent = customTitle || '编辑密码尚未同步';
+      $('#lockDesc').textContent =
+        customDesc ||
+        '请先在你设置过密码的设备上刷新本站，让密码同步到云端。';
+      fields.innerHTML = '';
+      submitBtn.hidden = true;
+      cancelBtn.textContent = '知道了';
+    } else if (mode === 'setup') {
       $('#lockTitle').textContent = '设置编辑密码';
       $('#lockDesc').textContent =
-        '第一次编辑前，请设置一个只属于你的本地密码。之后每次编辑都要输入它，别人无法修改你的生活记录。';
+        '第一次编辑前，请设置一个至少 4 位的编辑密码。密码会随云同步保存（只保存加盐哈希，不保存明文），之后所有设备都必须输入它才能编辑，别人无法修改你的内容。';
       fields.innerHTML =
         passwordInput('设置密码', 'lockPw1', '至少 4 位', 'new-password') +
         passwordInput('确认密码', 'lockPw2', '再输入一次', 'new-password');
-      $('#lockSubmit').textContent = '设置并解锁';
+      submitText = '设置并解锁';
     } else if (mode === 'verify') {
       $('#lockTitle').textContent = '输入编辑密码';
       $('#lockDesc').textContent =
-        '生活记录与简历内容仅本人可修改。请输入你设置的编辑密码。忘记密码只能清除本站浏览器数据重置，已填内容也会一并清空。';
+        '生活记录与简历内容仅本人可修改。请输入你在电脑上设置的编辑密码，所有设备统一使用这一个密码。';
       fields.innerHTML = passwordInput('编辑密码', 'lockPw1', '输入密码', 'current-password');
-      $('#lockSubmit').textContent = '解锁';
+      submitText = '解锁';
     } else if (mode === 'change') {
       $('#lockTitle').textContent = '修改编辑密码';
-      $('#lockDesc').textContent = '请输入当前密码，并设置新密码。';
+      $('#lockDesc').textContent =
+        '请输入当前密码，并设置新密码。修改会同步到云端，其他设备刷新后也会改用新密码。';
       fields.innerHTML =
         passwordInput('当前密码', 'lockPw0', '当前密码', 'current-password') +
         passwordInput('新密码', 'lockPw1', '至少 4 位', 'new-password') +
         passwordInput('确认新密码', 'lockPw2', '再输入一次', 'new-password');
-      $('#lockSubmit').textContent = '保存新密码';
+      submitText = '保存新密码';
     }
+    submitBtn.textContent = submitText;
 
     lockModal.classList.add('open');
     lockModal.setAttribute('aria-hidden', 'false');
     const first = fields.querySelector('input');
     if (first) setTimeout(() => first.focus(), 80);
-    void lock;
   }
 
   function closeLockModal() {
@@ -1578,7 +1799,18 @@
     if (first) first.focus();
   }
 
-  function handleLockSubmit() {
+  function lockCloudErrorText(err) {
+    const msg = String((err && err.message) || '');
+    if (msg === 'cloud-newer') return '云端简历内容有更新，请刷新页面后再修改密码。';
+    if (msg === 'lock-conflict') return '云端密码已被其他设备修改，请刷新页面后重试。';
+    if (msg === 'busy') return '正在同步数据，请稍后再试。';
+    if (msg === 'no-token') return '修改密码需要先连接云同步。';
+    return syncErrorText(err);
+  }
+
+  async function handleLockSubmit() {
+    const submitBtn = $('#lockSubmit');
+    if (submitBtn && submitBtn.disabled) return;
     if (modalMode === 'setup') {
       const pw1 = $('#lockPw1').value;
       const pw2 = $('#lockPw2').value;
@@ -1592,6 +1824,20 @@
       closeLockModal();
       openEditor();
       toast('密码已设置 · 现在可以编辑了');
+      // 云端还没有密码时，把刚设置的密码补传上去，让所有设备统一
+      const token = getCloudToken();
+      if (token && !cloudSnapshot.hasLock) {
+        syncMeta.dirty = true;
+        saveSyncMeta();
+        clearTimeout(pushTimer);
+        pushTimer = null;
+        updateSyncUI();
+        pushCloud(token).then(() => {
+          if (lastSyncError) toast('密码已设置，但云同步失败：' + lastSyncError);
+        });
+      } else {
+        updateSyncUI();
+      }
       return;
     }
 
@@ -1618,12 +1864,29 @@
       }
       if (pw1.length < 4) return lockError('新密码至少需要 4 位字符。');
       if (pw1 !== pw2) return lockError('两次输入的新密码不一致。');
-      const salt = randomSalt();
-      if (!setLock({ salt, hash: hashPassword(pw1, salt) })) {
-        return lockError('浏览器本地存储不可用，无法保存新密码。');
+      const token = getCloudToken();
+      if (!token) {
+        return lockError('修改密码需要先连接云同步：请关闭此窗口，在编辑抽屉底部点「云同步」连接令牌后再试。');
       }
-      closeLockModal();
-      toast('编辑密码已更新');
+      const salt = randomSalt();
+      const newLock = { salt, hash: hashPassword(pw1, salt) };
+      const submitBtn = $('#lockSubmit');
+      submitBtn.disabled = true;
+      submitBtn.textContent = '正在保存…';
+      try {
+        await changeCloudLock(token, newLock, lock);
+        if (!setLock(newLock)) {
+          return lockError('新密码已写入云端，但本机保存失败，请刷新页面后重新输入新密码。');
+        }
+        closeLockModal();
+        updateSyncUI();
+        toast('编辑密码已更新，所有设备将使用新密码');
+      } catch (err) {
+        lockError(lockCloudErrorText(err));
+      } finally {
+        submitBtn.disabled = false;
+        if (modalMode === 'change') submitBtn.textContent = '保存新密码';
+      }
     }
   }
 
